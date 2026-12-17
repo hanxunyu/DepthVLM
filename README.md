@@ -1,6 +1,6 @@
 <h1 align="center">
   <img src="assets/logo.png" height="48" alt="DepthVLM Logo" align="absmiddle">
-  &nbsp;Unlocking Dense Metric Depth Estimation in VLMs
+  &nbsp;DepthVLM: Unlocking Dense Metric Depth Estimation in VLMs
 </h1>
 
 <p align="center">
