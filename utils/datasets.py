@@ -295,7 +295,8 @@ class dataset_pixel_depth_train(Dataset):
 class dataset_pixel_depth_eval(Dataset):
     """Evaluation dataset for pixel-level depth prediction.
 
-    Both RGB and depth are resized to the `canonical_size` from jsonl.
+    Sparse annotations stay in the original depth grid until prediction.
+    Dense depth maps follow the same resize and crop as the RGB image.
     """
 
     def __init__(
@@ -400,70 +401,26 @@ class dataset_pixel_depth_eval(Dataset):
         else:  # auto
             use_sparse = has_sparse
 
-        # ===== New format: pixel_coords + depth (sparse-points GT) =====
         if use_sparse:
-            orig_coords = np.array(record["pixel_coords"], dtype=np.float64)  # (N, 2), each row [x, y]
-            gt_depths_jsonl = np.array(record["depth"], dtype=np.float32)     # (N,) values in the original jsonl resolution
+            # sample_points.py samples the original depth grid, which can
+            # differ from the RGB grid. Keep each point paired with its JSONL GT.
+            coords = np.asarray(record["pixel_coords"], dtype=np.int64)
+            depths = np.asarray(record["depth"], dtype=np.float32)
+            if coords.size == 0 and depths.size == 0:
+                return None
+            if depths.ndim != 1 or coords.shape != (depths.size, 2):
+                raise ValueError(f"Invalid sparse coordinate/depth pairs for {record['image']}")
 
-            # --- Coordinate transform: original image -> canonical_size -> crop ---
-            orig_rgb_size = record.get("original_rgb_size")  # [W_orig, H_orig]
-            if orig_rgb_size and canonical_size:
-                w_orig, h_orig = orig_rgb_size
-                w_canon, h_canon = canonical_size
-                # Scale by ratio
-                scale_x = w_canon / w_orig
-                scale_y = h_canon / h_orig
-                transformed = orig_coords.copy()
-                transformed[:, 0] = orig_coords[:, 0] * scale_x
-                transformed[:, 1] = orig_coords[:, 1] * scale_y
-
-                # If there is a center crop, subtract the offset as well
-                if crop_size:
-                    cw, ch = crop_size
-                    offset_x = (w_canon - cw) / 2.0
-                    offset_y = (h_canon - ch) / 2.0
-                    transformed[:, 0] -= offset_x
-                    transformed[:, 1] -= offset_y
-
-                pixel_coords = np.round(transformed).astype(np.int64)
-            else:
-                # No resize info; use the original coordinates directly
-                pixel_coords = orig_coords.astype(np.int64)
-
-            depth_path_rel = record.get("depth_path")
-            if depth_path_rel and cur_depth_root:
-                depth_abs_path = os.path.join(cur_depth_root, depth_path_rel)
-                gt_depth_map = _load_depth(
-                    depth_abs_path,
-                    depth_scale=record.get("depth_scale", 1000.0),
-                    min_depth=min_depth,
-                    max_depth=max_depth,
-                    canonical_size=canonical_size,
-                    crop_size=crop_size,
-                    depth_format=record.get("depth_format"),
-                )
-                if gt_depth_map is not None:
-                    # On the resized+cropped depth map, sample GT at the transformed coordinates
-                    map_h, map_w = gt_depth_map.shape
-                    gt_from_map = []
-                    for k in range(len(pixel_coords)):
-                        x, y = int(pixel_coords[k][0]), int(pixel_coords[k][1])
-                        if 0 <= x < map_w and 0 <= y < map_h:
-                            val = gt_depth_map[y, x]
-                            if val > 0:
-                                gt_from_map.append(val)
-                            else:
-                                # Point is 0 on the resized depth map (sparse depth lost during resize);
-                                # fall back to the original depth value from jsonl.
-                                gt_from_map.append(gt_depths_jsonl[k])
-                        else:
-                            gt_from_map.append(0.0)  # mark out-of-bounds points as invalid
-                    gt_depths = np.array(gt_from_map, dtype=np.float32)
-
-            result["pixel_coords"] = pixel_coords           # transformed coordinates (N, 2)
-            result["pixel_coords_orig"] = orig_coords.astype(np.int64)  # original coordinates, for debugging
-            result["gt_depths"] = gt_depths                 # GT sampled from the resized depth map
-            result["gt_depths_jsonl"] = gt_depths_jsonl     # original jsonl GT, for comparison
+            result["pixel_coords"] = coords
+            result["gt_depths"] = depths
+            # Legacy annotations without depth dimensions assume RGB-aligned points.
+            result["original_depth_size"] = (
+                record.get("original_depth_size")
+                or record.get("original_rgb_size")
+                or canonical_size
+                or image.size
+            )
+            result["canonical_size"] = canonical_size or image.size
             result["depth_type"] = record.get("depth_type", "z_depth")
             return result
 

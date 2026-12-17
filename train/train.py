@@ -199,24 +199,27 @@ def collate_fn(examples):
     """
     import torch
 
-    # Build messages
-    converted = [convert_example(example) for example in examples]
-
-    # Determine whether each sample has an assistant reply
-    has_reply = []
+    texts = []
+    reply_lengths = []
     for example in examples:
-        solution = example.get("solution", "")
-        has_reply.append(_with_text_reply and bool(solution))
-
-    # tokenize
-    texts = [
-        processor.apply_chat_template(
-            ex["messages"],
-            tokenize=False,
-            add_generation_prompt=not hr,  # add generation prompt when no assistant reply
+        messages = convert_example(example)["messages"]
+        has_reply = messages[-1]["role"] == "assistant"
+        text = processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=not has_reply,
         )
-        for ex, hr in zip(examples, has_reply)
-    ]
+        texts.append(text)
+
+        # Visual placeholders expand inside the prompt. The length in characters
+        # of the final assistant reply (including its turn terminator) is unchanged.
+        if has_reply:
+            prompt = processor.apply_chat_template(
+                messages[:-1], tokenize=False, add_generation_prompt=True,
+            )
+            if not text.startswith(prompt):
+                raise ValueError("Chat template does not place the assistant reply after the generation prompt")
+            reply_lengths.append(len(text) - len(prompt))
+        else:
+            reply_lengths.append(0)
 
     flat_images = []
     flat_videos = []
@@ -233,6 +236,8 @@ def collate_fn(examples):
         return_tensors="pt",
         padding=True,
     )
+    if any(reply_lengths):
+        processor_kwargs["return_offsets_mapping"] = True
     # Pass `images` only when present (passing None would hit an empty branch in image_processor and fail)
     if len(flat_images) > 0:
         processor_kwargs["images"] = flat_images
@@ -240,35 +245,17 @@ def collate_fn(examples):
         processor_kwargs["videos"] = flat_videos
     batch = processor(**processor_kwargs)
 
-    # ===== Build LM labels =====
-    # Strategy: compare token length of "with assistant reply" vs. "without assistant reply";
-    #           the diff portion corresponds to the token positions of the assistant reply.
-    labels = batch["input_ids"].clone()
-    pad_token_id = processor.tokenizer.pad_token_id
-    image_token_id = processor.tokenizer.convert_tokens_to_ids(processor.image_token)
-
-    # pad and image tokens never contribute to LM loss
-    labels[labels == pad_token_id] = -100
-    labels[labels == image_token_id] = -100
-
-    for i, example in enumerate(examples):
-        if has_reply[i]:
-            # Build prompt-only messages without the assistant reply
-            prompt_only_messages = [
-                m for m in example["messages"] if m["role"] != "assistant"
-            ]
-            prompt_only_text = processor.apply_chat_template(
-                prompt_only_messages, tokenize=False, add_generation_prompt=True,
-            )
-            prompt_only_ids = processor.tokenizer.encode(prompt_only_text, add_special_tokens=False)
-            prompt_len = len(prompt_only_ids)
-
-            # Set the prompt portion to -100, keep only the assistant reply portion
-            labels[i, :prompt_len] = -100
-        else:
-            # No assistant reply: all -100
-            labels[i, :] = -100
-
+    # The processor returns character offsets in the expanded multimodal text.
+    # Anchor the reply at its end so either padding side and any image size work.
+    labels = torch.full_like(batch["input_ids"], -100)
+    if any(reply_lengths):
+        offsets = batch.pop("offset_mapping")
+        for i, length in enumerate(reply_lengths):
+            if not length:
+                continue
+            reply_start = offsets[i, :, 1].max() - length
+            reply_mask = (offsets[i, :, 0] >= reply_start) & batch["attention_mask"][i].bool()
+            labels[i, reply_mask] = batch["input_ids"][i, reply_mask]
     batch["labels"] = labels
 
     # ===== Build pixel_depth_labels (pixel-level GT) =====
@@ -293,7 +280,8 @@ def collate_fn(examples):
         i = 0
         input_ids = batch["input_ids"][i]
         lbl = batch["labels"][i]
-        seq_len = (input_ids != pad_token_id).sum().item()
+        seq_len = batch["attention_mask"][i].sum().item()
+        image_token_id = processor.tokenizer.convert_tokens_to_ids(processor.image_token)
         n_img = (input_ids == image_token_id).sum().item()
         n_label_valid = (lbl != -100).sum().item()
         

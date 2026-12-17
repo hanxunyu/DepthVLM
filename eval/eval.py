@@ -38,6 +38,32 @@ def compute_delta1(pred: np.ndarray, gt: np.ndarray) -> float:
     return float((ratio < 1.25).mean())
 
 
+def sample_sparse_depth(pred_map: np.ndarray, sample: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Sample predictions at JSONL depth pixel centers, keeping GT values unchanged."""
+    depth_size = np.asarray(sample["original_depth_size"])
+    if depth_size.shape != (2,) or np.any(depth_size <= 0):
+        raise ValueError(f"Invalid original depth size: {depth_size}")
+
+    # Coordinates and sizes are in (x, y) / (width, height) order.
+    centers = sample["pixel_coords"] + 0.5
+    source_size = depth_size
+    canonical_size = np.asarray(sample["canonical_size"])
+    image_size = np.asarray(sample["image"].size)
+    if np.any(canonical_size != image_size):
+        # Match the integer offsets used by _load_and_resize_image.
+        offset = (canonical_size - image_size) // 2
+        centers = centers * canonical_size / depth_size - offset
+        source_size = image_size
+
+    # The processor can resize again to align the image with the patch grid.
+    # Round only once, on the final prediction grid, and exclude cropped points.
+    pred_size = np.asarray(pred_map.shape[::-1])
+    xy = np.floor(centers * pred_size / source_size).astype(np.int64)
+    inside = ((xy >= 0) & (xy < pred_size)).all(axis=1)
+    x, y = xy[inside].T
+    return pred_map[y, x], sample["gt_depths"][inside]
+
+
 def main(args):
     model_path = args.model_path
     image_folder = args.image_folder
@@ -209,50 +235,17 @@ def main(args):
 
                 # ===== Sparse-points mode: pixel_coords + gt_depths =====
                 if pixel_coords is not None and gt_depths is not None:
-                    pred_h, pred_w = pred_map.shape
-                    gt_depths_jsonl_all = msg.get("gt_depths_jsonl", None)  # (N,) all original points
-                    pred_at_points = []
-                    gt_at_points = []
-                    gt_jsonl_at_points = []  # jsonl GT aligned with gt_at_points
-                    for k in range(len(pixel_coords)):
-                        x, y = int(pixel_coords[k][0]), int(pixel_coords[k][1])
-                        # Coordinates are 0-based; x is the column (width), y is the row (height)
-                        if 0 <= x < pred_w and 0 <= y < pred_h:
-                            pred_at_points.append(pred_map[y, x])
-                            gt_at_points.append(gt_depths[k])
-                            if gt_depths_jsonl_all is not None:
-                                gt_jsonl_at_points.append(gt_depths_jsonl_all[k])
-                        else:
-                            # Out-of-bounds coordinate; skip this point
-                            pass
-
-                    pred_arr = np.array(pred_at_points, dtype=np.float32)
-                    gt_arr = np.array(gt_at_points, dtype=np.float32)
-                    gt_jsonl_arr = np.array(gt_jsonl_at_points, dtype=np.float32) if gt_jsonl_at_points else None
+                    pred_arr, gt_arr = sample_sparse_depth(pred_map, msg)
+                    if gt_arr.size == 0:
+                        logging.warning("No sparse points in view for %s, skipping", image_name)
+                        continue
                     delta1 = compute_delta1(pred_arr, gt_arr)
 
                     if i == 0 and b == 0:
-                        pixel_coords_orig = msg.get("pixel_coords_orig", None)
                         print(f"Sample 0 [sparse mode]: pred_map shape={pred_map.shape}, "
-                              f"n_points={len(pixel_coords)}, valid_points={len(pred_at_points)}")
-                        if pixel_coords_orig is not None and len(pixel_coords) > 0:
-                            print(f"  coord transform example: orig={pixel_coords_orig[0].tolist()} -> "
-                                  f"canonical={pixel_coords[0].tolist()}")
-                        if len(pred_at_points) > 0:
-                            print(f"  pred depths at points: min={pred_arr.min():.4f}, max={pred_arr.max():.4f}")
-                            print(f"  gt depths (final, with fallback): min={gt_arr.min():.4f}, max={gt_arr.max():.4f}")
-                            if gt_jsonl_arr is not None and len(gt_jsonl_arr) > 0:
-                                print(f"  gt depths (from jsonl, original):  min={gt_jsonl_arr.min():.4f}, max={gt_jsonl_arr.max():.4f}")
-                                # Count fallbacks: a point in gt_arr equal to gt_jsonl_arr is a fallback
-                                n_fallback = int(np.sum(np.abs(gt_arr - gt_jsonl_arr) < 1e-6))
-                                n_from_map = len(gt_arr) - n_fallback
-                                print(f"  gt source: {n_from_map} from depth_map, {n_fallback} from jsonl (fallback)")
-                                # Per-point comparison for the first few points
-                                n_show = min(3, len(gt_arr))
-                                for kk in range(n_show):
-                                    src = "jsonl" if abs(gt_arr[kk] - gt_jsonl_arr[kk]) < 1e-6 else "depth_map"
-                                    print(f"    point[{kk}]: gt={gt_arr[kk]:.4f} ({src}), gt_jsonl={gt_jsonl_arr[kk]:.4f}, "
-                                          f"pred={pred_arr[kk]:.4f}")
+                              f"n_points={len(pixel_coords)}, in_view={len(gt_arr)}")
+                        print(f"  pred depths at points: min={pred_arr.min():.4f}, max={pred_arr.max():.4f}")
+                        print(f"  gt depths from JSONL: min={gt_arr.min():.4f}, max={gt_arr.max():.4f}")
                         print(f"  delta1={delta1:.4f}")
                         print(f"  text_output={text_outputs[b][:200]}")
 
@@ -322,7 +315,7 @@ def main(args):
                         record["depth_map_file"] = depth_map_filename
                     # Sparse-points mode additionally records per-point info
                     if pixel_coords is not None and gt_depths is not None:
-                        record["n_eval_points"] = len(pixel_coords)
+                        record["n_eval_points"] = len(gt_arr)
                         record["eval_mode"] = "sparse_points"
                     else:
                         record["eval_mode"] = "dense_map"
@@ -348,7 +341,7 @@ if __name__ == "__main__":
     parser.add_argument("--image_folder", type=str, required=True)
     parser.add_argument("--json_path", type=str, required=True)
     parser.add_argument("--depth_root", type=str, default=None,
-                        help="Root dir of original depth maps for GT loading")
+                        help="Root dir of dense GT maps (unused for sparse evaluation)")
     parser.add_argument("--generate_text", action="store_true",
                         help="Generate text output (use for stage 1b models trained with LM loss)")
     parser.add_argument("--eval_mode", type=str, default="auto",
